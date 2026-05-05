@@ -69,9 +69,8 @@ public sealed class PPTransport(
                 DefaultStreamErrorCode = 0,
             };
 
-            AppLog.Info("PPTransport", $"Connecting to {_host}:{_port} (alpn={_alpn}, serverName={_serverName}).");
             _connection = await QuicConnection.ConnectAsync(options, cancellationToken);
-            AppLog.Info("PPTransport", "Connected.");
+            AppLog.Info("PPTransport", $"Connected to {_host}:{_port} (alpn={_alpn}, serverName={_serverName}).");
         }
         finally
         {
@@ -97,9 +96,8 @@ public sealed class PPTransport(
             _lifecycleGate.Release();
         }
 
-        AppLog.Info("PPTransport", $"Disconnecting (errorCode={errorCode}).");
         await CloseAndDisposeConnectionAsync(connection, errorCode, cancellationToken);
-        AppLog.Info("PPTransport", "Disconnected.");
+        AppLog.Info("PPTransport", $"Disconnecting (errorCode={errorCode}).");
     }
 
     public async Task<(ResponseEnvelope Envelope, TResponse? Response)> RequestAsync<TRequest, TResponse>(
@@ -117,36 +115,56 @@ public sealed class PPTransport(
             throw new ArgumentException("Route op is required.", nameof(op));
         }
 
-        await using var stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
-
-        var envelope = new RequestEnvelope
+        QuicStream? stream = null;
+        try
         {
-            Op = op,
-        };
+            stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
 
-        if (request is not null)
-        {
-            envelope.Request = ByteString.CopyFrom(request.ToByteArray());
+            var envelope = new RequestEnvelope
+            {
+                Op = op,
+            };
+
+            if (request is not null)
+            {
+                envelope.Request = ByteString.CopyFrom(request.ToByteArray());
+            }
+
+            await WriteFrameAsync(stream, FrameTypeData, envelope.ToByteArray(), cancellationToken);
+
+            var (FrameType, Payload) = await ReadFrameAsync(stream, cancellationToken);
+            if (FrameType != FrameTypeData)
+            {
+                throw new InvalidDataException($"Unexpected frame type: {FrameType}.");
+            }
+
+            var responseEnvelope = ResponseEnvelope.Parser.ParseFrom(Payload);
+
+            TResponse? response = null;
+            if (responseEnvelope.HasResponse && responseEnvelope.Response.Length > 0)
+            {
+                response = new TResponse();
+                response.MergeFrom(responseEnvelope.Response);
+            }
+
+            return (responseEnvelope, response);
         }
-
-        await WriteFrameAsync(stream, FrameTypeData, envelope.ToByteArray(), cancellationToken);
-
-        var (FrameType, Payload) = await ReadFrameAsync(stream, cancellationToken);
-        if (FrameType != FrameTypeData)
+        catch (OperationCanceledException)
         {
-            throw new InvalidDataException($"Unexpected frame type: {FrameType}.");
+            throw;
         }
-
-        var responseEnvelope = ResponseEnvelope.Parser.ParseFrom(Payload);
-
-        TResponse? response = null;
-        if (responseEnvelope.HasResponse && responseEnvelope.Response.Length > 0)
+        catch (Exception ex) when (IsConnectionLevelFailure(ex))
         {
-            response = new TResponse();
-            response.MergeFrom(responseEnvelope.Response);
+            await HandleBrokenConnectionAsync(connection);
+            throw;
         }
-
-        return (responseEnvelope, response);
+        finally
+        {
+            if (stream is not null)
+            {
+                await stream.DisposeAsync();
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -243,5 +261,49 @@ public sealed class PPTransport(
 
             read += bytesRead;
         }
+    }
+
+    private static bool IsConnectionLevelFailure(Exception ex)
+    {
+        if (ex is InvalidOperationException ioe
+            && ioe.Message.Contains("not connected", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (ex is QuicException qe)
+        {
+            var message = qe.Message;
+            return message.Contains("connection", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("not connected", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("shutdown", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
+    }
+
+    private async Task HandleBrokenConnectionAsync(QuicConnection failedConnection)
+    {
+        QuicConnection? toDispose = null;
+        await _lifecycleGate.WaitAsync();
+        try
+        {
+            if (ReferenceEquals(_connection, failedConnection))
+            {
+                toDispose = Interlocked.Exchange(ref _connection, null);
+            }
+        }
+        finally
+        {
+            _lifecycleGate.Release();
+        }
+
+        if (toDispose is null)
+        {
+            return;
+        }
+
+        AppLog.Info("PPTransport", "Detected broken QUIC connection. Marking as disconnected.");
+        await CloseAndDisposeConnectionAsync(toDispose, 0, CancellationToken.None);
     }
 }

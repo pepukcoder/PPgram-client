@@ -24,6 +24,12 @@ public sealed class BackgroundState(AppConfig config, CancellationToken appCt) :
             config.Alpn,
             config.ServerName,
             config.InsecureSkipCertificateValidation));
+    public ReconnectAttemptInfo? LastReconnectAttemptInfo => Client.LastReconnectAttemptInfo;
+    public event Action<ReconnectAttemptInfo?>? ReconnectAttemptChanged
+    {
+        add => Client.ReconnectAttemptChanged += value;
+        remove => Client.ReconnectAttemptChanged -= value;
+    }
 
     public async Task InitializeAsync(CancellationToken ct = default)
     {
